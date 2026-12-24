@@ -5,12 +5,12 @@ import struct
 import plistlib
 import zipfile
 import subprocess
+import urllib.parse
+import requests
 import telebot
 
 TOKEN = os.environ["BOT_TOKEN"]
 
-# خله False للدمج بدون شهادة (ببايثون مباشرة)
-# غيّره إلى True إذا عندك شهادة وتبي توقيع كامل بـ zsign
 USE_CERT = False
 P12_FILE = "cert.p12"
 P12_PASS = "123456"
@@ -21,10 +21,10 @@ user_files = {}
 
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
-FAT_CIGAM = 0xBEBAFECA
 LC_LOAD_DYLIB = 0xC
 LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_SEGMENT_64 = 0x19
+MAX_TG_UPLOAD = 48 * 1024 * 1024  # حد آمن تحت 50MB
 
 
 def strip_ansi(text):
@@ -35,8 +35,34 @@ def safe_name(name):
     return re.sub(r'[^A-Za-z0-9._-]', '_', name)
 
 
+def upload_temp(file_path):
+    """يرفع الملفات الكبيرة ويعطي رابط تحميل مباشر لمدة 72 ساعة"""
+    url = "https://litterbox.catbox.moe/resources/internals/api.php"
+    with open(file_path, "rb") as f:
+        r = requests.post(
+            url,
+            data={"reqtype": "fileupload", "time": "72h"},
+            files={"fileToUpload": f},
+            timeout=300
+        )
+    r.raise_for_status()
+    return r.text.strip()
+
+
+def send_result(chat_id, out_path, msg_id):
+    size = os.path.getsize(out_path)
+    caption = "تم الدمج والتوقيع بنجاح ✅" if USE_CERT else "تم الدمج بنجاح ✅ (بدون شهادة — جاهز للتوقيع)"
+    if size <= MAX_TG_UPLOAD:
+        with open(out_path, "rb") as f:
+            bot.send_document(chat_id, f, caption=caption)
+    else:
+        bot.edit_message_text("الملف الناتج أكبر من حد تيليجرام (50MB)، جاري رفعه وإنشاء رابط مباشر... ⏳", chat_id, msg_id)
+        dl_url = upload_temp(out_path)
+        bot.send_message(chat_id, f"{caption}\n\n🔗 رابط التحميل المباشر (صالح 72 ساعة):\n{dl_url}")
+    bot.delete_message(chat_id, msg_id)
+
+
 def patch_macho_slice(data, dylib_path):
-    """يحقن LC_LOAD_DYLIB داخل شريحة Mach-O 64-bit"""
     if len(data) < 32:
         raise ValueError("ملف التنفيذ تالف أو صغير جداً.")
 
@@ -60,7 +86,6 @@ def patch_macho_slice(data, dylib_path):
         if cmdsize == 0:
             break
 
-        # تحقق إذا كان الحقن موجود مسبقاً
         if cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB):
             name_off = struct.unpack_from("<I", data, offset + 8)[0]
             str_start = offset + name_off
@@ -68,9 +93,8 @@ def patch_macho_slice(data, dylib_path):
             if str_end != -1:
                 existing = data[str_start:str_end].decode("utf-8", errors="ignore")
                 if existing == dylib_path:
-                    return data, True  # موجود مسبقاً
+                    return data, True
 
-        # حساب بداية أول قسم لمعرفة المساحة الفارغة المتاحة
         if cmd == LC_SEGMENT_64 and offset + 72 <= len(data):
             nsects = struct.unpack_from("<I", data, offset + 64)[0]
             sect_off = offset + 72
@@ -78,7 +102,7 @@ def patch_macho_slice(data, dylib_path):
                 if sect_off + 80 > len(data):
                     break
                 s_offset = struct.unpack_from("<I", data, sect_off + 48)[0]
-                if s_offset > 0 and s_offset < min_sect_offset:
+                if 0 < s_offset < min_sect_offset:
                     min_sect_offset = s_offset
                 sect_off += 80
 
@@ -154,7 +178,6 @@ def inject_dylib_to_ipa(ipa_path, dylib_path, dylib_filename, out_path, work_dir
     with open(exec_path, "wb") as f:
         f.write(raw)
 
-    # إعادة ضغط الـ IPA بمستوى ضغط خفيف وسريع
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
         for root, _, files in os.walk(extract_dir):
             for file in files:
@@ -163,11 +186,38 @@ def inject_dylib_to_ipa(ipa_path, dylib_path, dylib_filename, out_path, work_dir
                 zout.write(full, rel)
 
 
+def process_injection(chat_id, ipa_path, clean_ipa, work_dir, msg_id):
+    out_path = os.path.join(work_dir, f"injected_{clean_ipa}")
+    if USE_CERT:
+        if not (os.path.exists(P12_FILE) and os.path.exists(PROV_FILE)):
+            raise ValueError("ملفات الشهادة cert.p12 أو prov.mobileprovision غير موجودة في مجلد البوت.")
+        cmd = [
+            "zsign", "-k", P12_FILE, "-p", P12_PASS,
+            "-m", PROV_FILE, "-l", user_files[chat_id]["dylib"],
+            "-z", "1", "-o", out_path, ipa_path
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(out_path):
+            err = strip_ansi(res.stderr or res.stdout)[-800:]
+            raise ValueError(err or "فشل zsign.")
+    else:
+        inject_dylib_to_ipa(
+            ipa_path,
+            user_files[chat_id]["dylib"],
+            user_files[chat_id]["dylib_name"],
+            out_path,
+            work_dir
+        )
+    send_result(chat_id, out_path, msg_id)
+
+
 @bot.message_handler(commands=["start"])
 def start(message):
     bot.reply_to(
         message,
-        "أهلاً! أرسل أولاً ملف التعديل (.dylib)\nوبعدها أرسل ملف التطبيق (.ipa)\n\nلإلغاء العملية أرسل /cancel"
+        "أهلاً! أرسل أولاً ملف التعديل (.dylib)\n"
+        "وبعدها أرسل ملف التطبيق (.ipa) مباشرة أو أرسل رابطه المباشر إذا كان أكبر من 20MB.\n\n"
+        "لإلغاء العملية أرسل /cancel"
     )
 
 
@@ -187,7 +237,7 @@ def handle_docs(message):
     file_size = message.document.file_size or 0
 
     if file_size > 20 * 1024 * 1024:
-        bot.reply_to(message, "حجم الملف أكبر من 20MB (حد تيليجرام للبوتات).")
+        bot.reply_to(message, "حجم الملف أكبر من 20MB (حد تيليجرام).\nارفعه على موقع رفع مثل catbox.moe وأرسل لي الرابط المباشر بداله.")
         return
 
     work_dir = f"/tmp/bot_{chat_id}"
@@ -205,7 +255,7 @@ def handle_docs(message):
                 f.write(downloaded)
             user_files[chat_id]["dylib"] = dylib_path
             user_files[chat_id]["dylib_name"] = clean_dylib
-            bot.reply_to(message, f"تم استلام {orig_name} ✅\nالحين أرسل ملف الـ .ipa")
+            bot.reply_to(message, f"تم استلام {orig_name} ✅\nالحين أرسل ملف الـ .ipa أو رابطه المباشر.")
 
         elif lower_name.endswith(".ipa"):
             if "dylib" not in user_files[chat_id]:
@@ -214,38 +264,11 @@ def handle_docs(message):
 
             clean_ipa = safe_name(orig_name)
             ipa_path = os.path.join(work_dir, clean_ipa)
-            out_path = os.path.join(work_dir, f"injected_{clean_ipa}")
             with open(ipa_path, "wb") as f:
                 f.write(downloaded)
 
             msg = bot.reply_to(message, "جاري الدمج... انتظر شوي ⏳")
-
-            if USE_CERT:
-                if not (os.path.exists(P12_FILE) and os.path.exists(PROV_FILE)):
-                    raise ValueError("ملفات الشهادة cert.p12 أو prov.mobileprovision غير موجودة في مجلد البوت.")
-                cmd = [
-                    "zsign", "-k", P12_FILE, "-p", P12_PASS,
-                    "-m", PROV_FILE, "-l", user_files[chat_id]["dylib"],
-                    "-z", "1", "-o", out_path, ipa_path
-                ]
-                res = subprocess.run(cmd, capture_output=True, text=True)
-                if res.returncode != 0 or not os.path.exists(out_path):
-                    err = strip_ansi(res.stderr or res.stdout)[-800:]
-                    raise ValueError(err or "فشل zsign.")
-            else:
-                inject_dylib_to_ipa(
-                    ipa_path,
-                    user_files[chat_id]["dylib"],
-                    user_files[chat_id]["dylib_name"],
-                    out_path,
-                    work_dir
-                )
-
-            with open(out_path, "rb") as f:
-                caption = "تم الدمج والتوقيع بنجاح ✅" if USE_CERT else "تم الدمج بنجاح ✅ (بدون شهادة — جاهز للتوقيع)"
-                bot.send_document(chat_id, f, caption=caption)
-            bot.delete_message(chat_id, msg.message_id)
-
+            process_injection(chat_id, ipa_path, clean_ipa, work_dir, msg.message_id)
             shutil.rmtree(work_dir, ignore_errors=True)
             user_files.pop(chat_id, None)
         else:
@@ -253,6 +276,45 @@ def handle_docs(message):
 
     except Exception as e:
         bot.reply_to(message, f"فشل الدمج ❌:\n{strip_ansi(str(e))}")
+        shutil.rmtree(work_dir, ignore_errors=True)
+        user_files.pop(chat_id, None)
+
+
+@bot.message_handler(func=lambda m: bool(m.text and m.text.strip().startswith(("http://", "https://"))))
+def handle_url(message):
+    chat_id = message.chat.id
+    url = message.text.strip()
+
+    if "dylib" not in user_files.get(chat_id, {}):
+        bot.reply_to(message, "أرسل ملف الـ .dylib أولاً قبل ما ترسل رابط الـ IPA.")
+        return
+
+    work_dir = f"/tmp/bot_{chat_id}"
+    os.makedirs(work_dir, exist_ok=True)
+    msg = bot.reply_to(message, "جاري تحميل الـ IPA من الرابط... ⏳")
+
+    try:
+        parsed_path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+        base_name = os.path.basename(parsed_path)
+        if not base_name.lower().endswith(".ipa"):
+            base_name = "app.ipa"
+        clean_ipa = safe_name(base_name)
+        ipa_path = os.path.join(work_dir, clean_ipa)
+
+        with requests.get(url, stream=True, timeout=180, allow_redirects=True) as r:
+            r.raise_for_status()
+            with open(ipa_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 512):
+                    if chunk:
+                        f.write(chunk)
+
+        bot.edit_message_text("تم التحميل ✅ جاري الدمج... انتظر شوي ⏳", chat_id, msg.message_id)
+        process_injection(chat_id, ipa_path, clean_ipa, work_dir, msg.message_id)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        user_files.pop(chat_id, None)
+
+    except Exception as e:
+        bot.reply_to(message, f"فشل التحميل أو الدمج ❌:\n{strip_ansi(str(e))}")
         shutil.rmtree(work_dir, ignore_errors=True)
         user_files.pop(chat_id, None)
 
