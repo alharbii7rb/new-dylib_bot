@@ -26,6 +26,10 @@ LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_SEGMENT_64 = 0x19
 MAX_TG_UPLOAD = 48 * 1024 * 1024  # حد آمن تحت 50MB
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}
+
 
 def strip_ansi(text):
     return re.sub(r'\x1b\[[0-9;]*[mK]', '', text or '')
@@ -35,18 +39,53 @@ def safe_name(name):
     return re.sub(r'[^A-Za-z0-9._-]', '_', name)
 
 
+def normalize_url(url):
+    """يحوّل روابط Pixeldrain و Dropbox و tmpfiles إلى روابط تحميل مباشر تلقائياً"""
+    url = url.strip()
+    if "pixeldrain.com/u/" in url:
+        return url.replace("pixeldrain.com/u/", "pixeldrain.com/api/file/", 1)
+    if "dropbox.com/" in url and "dl=0" in url:
+        return url.replace("dl=0", "dl=1")
+    if "tmpfiles.org/" in url and "tmpfiles.org/dl/" not in url:
+        return url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
+    return url
+
+
 def upload_temp(file_path):
-    """يرفع الملفات الكبيرة ويعطي رابط تحميل مباشر لمدة 72 ساعة"""
-    url = "https://litterbox.catbox.moe/resources/internals/api.php"
+    """يرفع الملفات الكبيرة على Gofile ويعطي رابط تحميل مباشر"""
+    filename = os.path.basename(file_path)
+
+    # 1) المحاولة الأساسية عبر Gofile (يدعم الأحجام الكبيرة مثل 500MB)
+    try:
+        srv_res = requests.get("https://api.gofile.io/servers", headers=HEADERS, timeout=30)
+        srv_res.raise_for_status()
+        server = srv_res.json()["data"]["servers"][0]["name"]
+
+        with open(file_path, "rb") as f:
+            up_res = requests.post(
+                f"https://{server}.gofile.io/contents/uploadfile",
+                headers=HEADERS,
+                files={"file": (filename, f)},
+                timeout=600
+            )
+        up_res.raise_for_status()
+        data = up_res.json()
+        if data.get("status") == "ok":
+            return data["data"]["downloadPage"]
+    except Exception:
+        pass
+
+    # 2) بديل احتياطي عبر tmpfiles.org
     with open(file_path, "rb") as f:
         r = requests.post(
-            url,
-            data={"reqtype": "fileupload", "time": "72h"},
-            files={"fileToUpload": f},
-            timeout=300
+            "https://tmpfiles.org/api/v1/upload",
+            headers=HEADERS,
+            files={"file": (filename, f)},
+            timeout=600
         )
     r.raise_for_status()
-    return r.text.strip()
+    page_url = r.json()["data"]["url"]
+    return page_url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
 
 
 def send_result(chat_id, out_path, msg_id):
@@ -58,7 +97,7 @@ def send_result(chat_id, out_path, msg_id):
     else:
         bot.edit_message_text("الملف الناتج أكبر من حد تيليجرام (50MB)، جاري رفعه وإنشاء رابط مباشر... ⏳", chat_id, msg_id)
         dl_url = upload_temp(out_path)
-        bot.send_message(chat_id, f"{caption}\n\n🔗 رابط التحميل المباشر (صالح 72 ساعة):\n{dl_url}")
+        bot.send_message(chat_id, f"{caption}\n\n🔗 رابط التحميل:\n{dl_url}")
     bot.delete_message(chat_id, msg_id)
 
 
@@ -216,7 +255,7 @@ def start(message):
     bot.reply_to(
         message,
         "أهلاً! أرسل أولاً ملف التعديل (.dylib)\n"
-        "وبعدها أرسل ملف التطبيق (.ipa) مباشرة أو أرسل رابطه المباشر إذا كان أكبر من 20MB.\n\n"
+        "وبعدها أرسل ملف التطبيق (.ipa) مباشرة أو أرسل رابطه إذا كان أكبر من 20MB.\n\n"
         "لإلغاء العملية أرسل /cancel"
     )
 
@@ -237,7 +276,7 @@ def handle_docs(message):
     file_size = message.document.file_size or 0
 
     if file_size > 20 * 1024 * 1024:
-        bot.reply_to(message, "حجم الملف أكبر من 20MB (حد تيليجرام).\nارفعه على موقع رفع مثل catbox.moe وأرسل لي الرابط المباشر بداله.")
+        bot.reply_to(message, "حجم الملف أكبر من 20MB (حد تيليجرام).\nارفعه على موقع رفع مثل pixeldrain.com وأرسل لي الرابط بداله.")
         return
 
     work_dir = f"/tmp/bot_{chat_id}"
@@ -255,7 +294,7 @@ def handle_docs(message):
                 f.write(downloaded)
             user_files[chat_id]["dylib"] = dylib_path
             user_files[chat_id]["dylib_name"] = clean_dylib
-            bot.reply_to(message, f"تم استلام {orig_name} ✅\nالحين أرسل ملف الـ .ipa أو رابطه المباشر.")
+            bot.reply_to(message, f"تم استلام {orig_name} ✅\nالحين أرسل ملف الـ .ipa أو رابطه.")
 
         elif lower_name.endswith(".ipa"):
             if "dylib" not in user_files[chat_id]:
@@ -283,7 +322,7 @@ def handle_docs(message):
 @bot.message_handler(func=lambda m: bool(m.text and m.text.strip().startswith(("http://", "https://"))))
 def handle_url(message):
     chat_id = message.chat.id
-    url = message.text.strip()
+    url = normalize_url(message.text.strip())
 
     if "dylib" not in user_files.get(chat_id, {}):
         bot.reply_to(message, "أرسل ملف الـ .dylib أولاً قبل ما ترسل رابط الـ IPA.")
@@ -301,7 +340,7 @@ def handle_url(message):
         clean_ipa = safe_name(base_name)
         ipa_path = os.path.join(work_dir, clean_ipa)
 
-        with requests.get(url, stream=True, timeout=180, allow_redirects=True) as r:
+        with requests.get(url, headers=HEADERS, stream=True, timeout=300, allow_redirects=True) as r:
             r.raise_for_status()
             with open(ipa_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=1024 * 512):
