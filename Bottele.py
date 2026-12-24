@@ -51,6 +51,28 @@ def normalize_url(url):
     return url
 
 
+def extract_dylib_from_deb(deb_path, work_dir):
+    """يفك ملف .deb ويستخرج أول ملف .dylib داخله"""
+    deb_ex = os.path.join(work_dir, "deb_extracted")
+    shutil.rmtree(deb_ex, ignore_errors=True)
+    os.makedirs(deb_ex, exist_ok=True)
+
+    res = subprocess.run(["dpkg-deb", "-x", deb_path, deb_ex], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise ValueError(f"فشل فك ملف الـ deb:\n{strip_ansi(res.stderr or res.stdout)[-400:]}")
+
+    found = []
+    for root, _, files in os.walk(deb_ex):
+        for fn in files:
+            if fn.lower().endswith(".dylib"):
+                found.append(os.path.join(root, fn))
+
+    if not found:
+        raise ValueError("لم يتم العثور على أي ملف .dylib داخل ملف الـ .deb.")
+
+    return found[0]
+
+
 def upload_temp(file_path):
     """يرفع الملفات الكبيرة على Gofile ويعطي رابط تحميل مباشر"""
     filename = os.path.basename(file_path)
@@ -254,7 +276,7 @@ def process_injection(chat_id, ipa_path, clean_ipa, work_dir, msg_id):
 def start(message):
     bot.reply_to(
         message,
-        "أهلاً! أرسل أولاً ملف التعديل (.dylib)\n"
+        "أهلاً! أرسل أولاً ملف التعديل (.dylib أو .deb)\n"
         "وبعدها أرسل ملف التطبيق (.ipa) مباشرة أو أرسل رابطه إذا كان أكبر من 20MB.\n\n"
         "لإلغاء العملية أرسل /cancel"
     )
@@ -296,9 +318,30 @@ def handle_docs(message):
             user_files[chat_id]["dylib_name"] = clean_dylib
             bot.reply_to(message, f"تم استلام {orig_name} ✅\nالحين أرسل ملف الـ .ipa أو رابطه.")
 
+        elif lower_name.endswith(".deb"):
+            msg = bot.reply_to(message, "جاري استخراج ملف .dylib من الـ deb... ⏳")
+            clean_deb = safe_name(orig_name)
+            deb_path = os.path.join(work_dir, clean_deb)
+            with open(deb_path, "wb") as f:
+                f.write(downloaded)
+
+            extracted_path = extract_dylib_from_deb(deb_path, work_dir)
+            orig_dylib = os.path.basename(extracted_path)
+            clean_dylib = safe_name(orig_dylib)
+            dylib_path = os.path.join(work_dir, clean_dylib)
+            shutil.copy2(extracted_path, dylib_path)
+
+            user_files[chat_id]["dylib"] = dylib_path
+            user_files[chat_id]["dylib_name"] = clean_dylib
+            bot.edit_message_text(
+                f"تم استخراج {orig_dylib} من الـ deb بنجاح ✅\nالحين أرسل ملف الـ .ipa أو رابطه.",
+                chat_id,
+                msg.message_id
+            )
+
         elif lower_name.endswith(".ipa"):
             if "dylib" not in user_files[chat_id]:
-                bot.reply_to(message, "أرسل ملف الـ .dylib أولاً قبل ملف الـ IPA.")
+                bot.reply_to(message, "أرسل ملف الـ .dylib أو .deb أولاً قبل ملف الـ IPA.")
                 return
 
             clean_ipa = safe_name(orig_name)
@@ -311,7 +354,7 @@ def handle_docs(message):
             shutil.rmtree(work_dir, ignore_errors=True)
             user_files.pop(chat_id, None)
         else:
-            bot.reply_to(message, "أرسل ملف بصيغة .dylib أو .ipa فقط.")
+            bot.reply_to(message, "أرسل ملف بصيغة .dylib أو .deb أو .ipa فقط.")
 
     except Exception as e:
         bot.reply_to(message, f"فشل الدمج ❌:\n{strip_ansi(str(e))}")
@@ -325,7 +368,7 @@ def handle_url(message):
     url = normalize_url(message.text.strip())
 
     if "dylib" not in user_files.get(chat_id, {}):
-        bot.reply_to(message, "أرسل ملف الـ .dylib أولاً قبل ما ترسل رابط الـ IPA.")
+        bot.reply_to(message, "أرسل ملف الـ .dylib أو .deb أولاً قبل ما ترسل رابط الـ IPA.")
         return
 
     work_dir = f"/tmp/bot_{chat_id}"
