@@ -1,6 +1,6 @@
 FROM python:3.11-slim
 WORKDIR /app
-RUN pip install --no-cache-dir pyTelegramBotAPI
+RUN pip install --no-cache-dir pyTelegramBotAPI requests
 COPY . .
 CMD ["python3", "Bottele.py"]
 
