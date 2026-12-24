@@ -1,136 +1,261 @@
-import os, re, shutil, struct, plistlib, zipfile, subprocess, telebot
+import os
+import re
+import shutil
+import struct
+import plistlib
+import zipfile
+import subprocess
+import telebot
 
-TOKEN = os.getenv("BOT_TOKEN", "")
+TOKEN = os.environ["BOT_TOKEN"]
+
+# خله False للدمج بدون شهادة (ببايثون مباشرة)
+# غيّره إلى True إذا عندك شهادة وتبي توقيع كامل بـ zsign
 USE_CERT = False
 P12_FILE = "cert.p12"
 P12_PASS = "123456"
 PROV_FILE = "prov.mobileprovision"
 
-telebot.apihelper.READ_TIMEOUT = 300
-telebot.apihelper.CONNECT_TIMEOUT = 60
 bot = telebot.TeleBot(TOKEN)
 user_files = {}
 
-def strip_ansi(t):
-    return re.sub(r'\x1b\[[0-9;]*[mK]', '', t or '')
+MH_MAGIC_64 = 0xFEEDFACF
+FAT_MAGIC = 0xCAFEBABE
+FAT_CIGAM = 0xBEBAFECA
+LC_LOAD_DYLIB = 0xC
+LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_SEGMENT_64 = 0x19
 
-def safe_name(n):
-    return re.sub(r'[^A-Za-z0-9._-]', '_', n)
 
-def patch_macho(data, dylib_path):
-    if len(data) < 32: raise ValueError("Bad Mach-O")
-    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
-    if magic != 0xFEEDFACF: return data, False
-    pb = dylib_path.encode() + b"\x00"
-    pb += b"\x00" * ((8 - len(pb) % 8) % 8)
-    new_sz = 24 + len(pb)
-    off, end_cmds, min_s = 32, 32 + sizeofcmds, len(data)
+def strip_ansi(text):
+    return re.sub(r'\x1b\[[0-9;]*[mK]', '', text or '')
+
+
+def safe_name(name):
+    return re.sub(r'[^A-Za-z0-9._-]', '_', name)
+
+
+def patch_macho_slice(data, dylib_path):
+    """يحقن LC_LOAD_DYLIB داخل شريحة Mach-O 64-bit"""
+    if len(data) < 32:
+        raise ValueError("ملف التنفيذ تالف أو صغير جداً.")
+
+    magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != MH_MAGIC_64:
+        return data, False
+
+    path_bytes = dylib_path.encode("utf-8") + b"\x00"
+    pad_len = (8 - (len(path_bytes) % 8)) % 8
+    path_padded = path_bytes + (b"\x00" * pad_len)
+    new_cmdsize = 24 + len(path_padded)
+
+    offset = 32
+    end_cmds = 32 + sizeofcmds
+    min_sect_offset = len(data)
+
     for _ in range(ncmds):
-        cmd, csz = struct.unpack_from("<II", data, off)
-        if csz == 0: break
-        if cmd in (0xC, 0x80000018):
-            no = struct.unpack_from("<I", data, off + 8)[0]
-            se = data.find(b"\x00", off + no, off + csz)
-            if se != -1 and data[off + no:se].decode(errors="ignore") == dylib_path:
-                return data, True
-        if cmd == 0x19 and off + 72 <= len(data):
-            ns = struct.unpack_from("<I", data, off + 64)[0]
-            so = off + 72
-            for _ in range(ns):
-                if so + 80 > len(data): break
-                sv = struct.unpack_from("<I", data, so + 48)[0]
-                if 0 < sv < min_s: min_s = sv
-                so += 80
-        off += csz
-    if end_cmds + new_sz > min_s:
-        raise ValueError("No header space for injection")
-    data[end_cmds:end_cmds + new_sz] = struct.pack("<IIIIII", 0xC, new_sz, 24, 2, 0, 0) + pb
-    struct.pack_into("<II", data, 16, ncmds + 1, sizeofcmds + new_sz)
+        if offset + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", data, offset)
+        if cmdsize == 0:
+            break
+
+        # تحقق إذا كان الحقن موجود مسبقاً
+        if cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB):
+            name_off = struct.unpack_from("<I", data, offset + 8)[0]
+            str_start = offset + name_off
+            str_end = data.find(b"\x00", str_start, offset + cmdsize)
+            if str_end != -1:
+                existing = data[str_start:str_end].decode("utf-8", errors="ignore")
+                if existing == dylib_path:
+                    return data, True  # موجود مسبقاً
+
+        # حساب بداية أول قسم لمعرفة المساحة الفارغة المتاحة
+        if cmd == LC_SEGMENT_64 and offset + 72 <= len(data):
+            nsects = struct.unpack_from("<I", data, offset + 64)[0]
+            sect_off = offset + 72
+            for _ in range(nsects):
+                if sect_off + 80 > len(data):
+                    break
+                s_offset = struct.unpack_from("<I", data, sect_off + 48)[0]
+                if s_offset > 0 and s_offset < min_sect_offset:
+                    min_sect_offset = s_offset
+                sect_off += 80
+
+        offset += cmdsize
+
+    if end_cmds + new_cmdsize > min_sect_offset:
+        raise ValueError("لا توجد مساحة كافية داخل هيدر التطبيق لحقن الـ dylib.")
+
+    new_cmd = struct.pack("<IIIIII", LC_LOAD_DYLIB, new_cmdsize, 24, 2, 0, 0) + path_padded
+    data[end_cmds:end_cmds + new_cmdsize] = new_cmd
+    struct.pack_into("<II", data, 16, ncmds + 1, sizeofcmds + new_cmdsize)
     return data, True
 
-def inject_ipa(ipa_p, dylib_p, dylib_n, out_p, wdir):
-    ex = os.path.join(wdir, "ex")
-    with zipfile.ZipFile(ipa_p, "r") as z: z.extractall(ex)
-    pl = os.path.join(ex, "Payload")
-    apps = [d for d in os.listdir(pl) if d.endswith(".app")]
-    if not apps: raise ValueError("No .app found")
-    app = os.path.join(pl, apps[0])
-    with open(os.path.join(app, "Info.plist"), "rb") as f:
-        exe = plistlib.load(f).get("CFBundleExecutable")
-    exe_p = os.path.join(app, exe)
-    fw = os.path.join(app, "Frameworks")
-    os.makedirs(fw, exist_ok=True)
-    shutil.copy2(dylib_p, os.path.join(fw, dylib_n))
-    lp = f"@executable_path/Frameworks/{dylib_n}"
-    with open(exe_p, "rb") as f: raw = bytearray(f.read())
-    if struct.unpack_from(">I", raw, 0)[0] == 0xCAFEBABE:
-        nfat = struct.unpack_from(">I", raw, 4)[0]
-        ok_any = False
-        for i in range(nfat):
-            _, _, so, ss, _ = struct.unpack_from(">IIIII", raw, 8 + i * 20)
-            sl, ok = patch_macho(bytearray(raw[so:so + ss]), lp)
-            if ok: raw[so:so + ss] = sl; ok_any = True
-        if not ok_any: raise ValueError("Not 64-bit Mach-O")
+
+def inject_dylib_to_ipa(ipa_path, dylib_path, dylib_filename, out_path, work_dir):
+    extract_dir = os.path.join(work_dir, "extracted")
+    os.makedirs(extract_dir, exist_ok=True)
+
+    with zipfile.ZipFile(ipa_path, "r") as z:
+        z.extractall(extract_dir)
+
+    payload_dir = os.path.join(extract_dir, "Payload")
+    if not os.path.isdir(payload_dir):
+        raise ValueError("ملف الـ IPA لا يحتوي على مجلد Payload.")
+
+    app_dirs = [d for d in os.listdir(payload_dir) if d.endswith(".app")]
+    if not app_dirs:
+        raise ValueError("لم يتم العثور على مجلد .app داخل Payload.")
+
+    app_dir = os.path.join(payload_dir, app_dirs[0])
+    info_plist_path = os.path.join(app_dir, "Info.plist")
+    if not os.path.exists(info_plist_path):
+        raise ValueError("ملف Info.plist غير موجود داخل التطبيق.")
+
+    with open(info_plist_path, "rb") as f:
+        info = plistlib.load(f)
+
+    exec_name = info.get("CFBundleExecutable")
+    if not exec_name:
+        raise ValueError("لم يتم العثور على اسم الملف التنفيذي في Info.plist.")
+
+    exec_path = os.path.join(app_dir, exec_name)
+    if not os.path.exists(exec_path):
+        raise ValueError(f"الملف التنفيذي {exec_name} غير موجود.")
+
+    frameworks_dir = os.path.join(app_dir, "Frameworks")
+    os.makedirs(frameworks_dir, exist_ok=True)
+    shutil.copy2(dylib_path, os.path.join(frameworks_dir, dylib_filename))
+
+    load_path = f"@executable_path/Frameworks/{dylib_filename}"
+
+    with open(exec_path, "rb") as f:
+        raw = bytearray(f.read())
+
+    top_magic = struct.unpack_from(">I", raw, 0)[0]
+    patched = False
+
+    if top_magic == FAT_MAGIC:
+        nfat_arch = struct.unpack_from(">I", raw, 4)[0]
+        for i in range(nfat_arch):
+            _, _, slice_off, slice_size, _ = struct.unpack_from(">IIIII", raw, 8 + i * 20)
+            slice_data = bytearray(raw[slice_off:slice_off + slice_size])
+            slice_data, ok = patch_macho_slice(slice_data, load_path)
+            if ok:
+                raw[slice_off:slice_off + slice_size] = slice_data
+                patched = True
     else:
-        raw, ok = patch_macho(raw, lp)
-        if not ok: raise ValueError("Not 64-bit Mach-O")
-    with open(exe_p, "wb") as f: f.write(raw)
-    with zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zo:
-        for r, _, fs in os.walk(ex):
-            for fn in fs:
-                fp = os.path.join(r, fn)
-                zo.write(fp, os.path.relpath(fp, ex))
+        raw, patched = patch_macho_slice(raw, load_path)
+
+    if not patched:
+        raise ValueError("التطبيق ليس 64-bit Mach-O أو لم يمكن حقنه.")
+
+    with open(exec_path, "wb") as f:
+        f.write(raw)
+
+    # إعادة ضغط الـ IPA بمستوى ضغط خفيف وسريع
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
+        for root, _, files in os.walk(extract_dir):
+            for file in files:
+                full = os.path.join(root, file)
+                rel = os.path.relpath(full, extract_dir)
+                zout.write(full, rel)
+
 
 @bot.message_handler(commands=["start"])
-def start(m):
-    bot.reply_to(m, "Send .dylib first, then .ipa. (/cancel to reset)")
+def start(message):
+    bot.reply_to(
+        message,
+        "أهلاً! أرسل أولاً ملف التعديل (.dylib)\nوبعدها أرسل ملف التطبيق (.ipa)\n\nلإلغاء العملية أرسل /cancel"
+    )
+
 
 @bot.message_handler(commands=["cancel"])
-def cancel(m):
-    shutil.rmtree(f"/tmp/bot_{m.chat.id}", ignore_errors=True)
-    user_files.pop(m.chat.id, None)
-    bot.reply_to(m, "Cancelled.")
+def cancel(message):
+    chat_id = message.chat.id
+    shutil.rmtree(f"/tmp/bot_{chat_id}", ignore_errors=True)
+    user_files.pop(chat_id, None)
+    bot.reply_to(message, "تم إلغاء العملية ومسح الملفات المؤقتة.")
+
 
 @bot.message_handler(content_types=["document"])
-def docs(m):
-    cid = m.chat.id
-    on = m.document.file_name or ""
-    if (m.document.file_size or 0) > 20 * 1024 * 1024:
-        bot.reply_to(m, "Max file size is 20MB."); return
-    wd = f"/tmp/bot_{cid}"
-    os.makedirs(wd, exist_ok=True)
-    user_files.setdefault(cid, {})
+def handle_docs(message):
+    chat_id = message.chat.id
+    orig_name = message.document.file_name or ""
+    lower_name = orig_name.lower()
+    file_size = message.document.file_size or 0
+
+    if file_size > 20 * 1024 * 1024:
+        bot.reply_to(message, "حجم الملف أكبر من 20MB (حد تيليجرام للبوتات).")
+        return
+
+    work_dir = f"/tmp/bot_{chat_id}"
+    os.makedirs(work_dir, exist_ok=True)
+    user_files.setdefault(chat_id, {})
+
     try:
-        fi = bot.get_file(m.document.file_id)
-        data = bot.download_file(fi.file_path)
-        if on.lower().endswith(".dylib"):
-            dn = safe_name(on); dp = os.path.join(wd, dn)
-            open(dp, "wb").write(data)
-            user_files[cid] = {"dylib": dp, "name": dn}
-            bot.reply_to(m, f"Got {on}. Now send .ipa")
-        elif on.lower().endswith(".ipa"):
-            if "dylib" not in user_files[cid]:
-                bot.reply_to(m, "Send .dylib first."); return
-            cn = safe_name(on); ip = os.path.join(wd, cn)
-            op = os.path.join(wd, f"injected_{cn}")
-            open(ip, "wb").write(data)
-            msg = bot.reply_to(m, "Injecting...")
+        file_info = bot.get_file(message.document.file_id)
+        downloaded = bot.download_file(file_info.file_path)
+
+        if lower_name.endswith(".dylib"):
+            clean_dylib = safe_name(orig_name)
+            dylib_path = os.path.join(work_dir, clean_dylib)
+            with open(dylib_path, "wb") as f:
+                f.write(downloaded)
+            user_files[chat_id]["dylib"] = dylib_path
+            user_files[chat_id]["dylib_name"] = clean_dylib
+            bot.reply_to(message, f"تم استلام {orig_name} ✅\nالحين أرسل ملف الـ .ipa")
+
+        elif lower_name.endswith(".ipa"):
+            if "dylib" not in user_files[chat_id]:
+                bot.reply_to(message, "أرسل ملف الـ .dylib أولاً قبل ملف الـ IPA.")
+                return
+
+            clean_ipa = safe_name(orig_name)
+            ipa_path = os.path.join(work_dir, clean_ipa)
+            out_path = os.path.join(work_dir, f"injected_{clean_ipa}")
+            with open(ipa_path, "wb") as f:
+                f.write(downloaded)
+
+            msg = bot.reply_to(message, "جاري الدمج... انتظر شوي ⏳")
+
             if USE_CERT:
-                cmd = ["zsign", "-k", P12_FILE, "-p", P12_PASS, "-m", PROV_FILE, "-l", user_files[cid]["dylib"], "-z", "1", "-o", op, ip]
-                r = subprocess.run(cmd, capture_output=True, text=True)
-                if r.returncode != 0 or not os.path.exists(op):
-                    raise ValueError(strip_ansi(r.stderr or r.stdout)[-800:])
+                if not (os.path.exists(P12_FILE) and os.path.exists(PROV_FILE)):
+                    raise ValueError("ملفات الشهادة cert.p12 أو prov.mobileprovision غير موجودة في مجلد البوت.")
+                cmd = [
+                    "zsign", "-k", P12_FILE, "-p", P12_PASS,
+                    "-m", PROV_FILE, "-l", user_files[chat_id]["dylib"],
+                    "-z", "1", "-o", out_path, ipa_path
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0 or not os.path.exists(out_path):
+                    err = strip_ansi(res.stderr or res.stdout)[-800:]
+                    raise ValueError(err or "فشل zsign.")
             else:
-                inject_ipa(ip, user_files[cid]["dylib"], user_files[cid]["name"], op, wd)
-            with open(op, "rb") as f:
-                bot.send_document(cid, f, caption="Done! Ready to sign.", timeout=300)
-            bot.delete_message(cid, msg.message_id)
-            shutil.rmtree(wd, ignore_errors=True); user_files.pop(cid, None)
+                inject_dylib_to_ipa(
+                    ipa_path,
+                    user_files[chat_id]["dylib"],
+                    user_files[chat_id]["dylib_name"],
+                    out_path,
+                    work_dir
+                )
+
+            with open(out_path, "rb") as f:
+                caption = "تم الدمج والتوقيع بنجاح ✅" if USE_CERT else "تم الدمج بنجاح ✅ (بدون شهادة — جاهز للتوقيع)"
+                bot.send_document(chat_id, f, caption=caption)
+            bot.delete_message(chat_id, msg.message_id)
+
+            shutil.rmtree(work_dir, ignore_errors=True)
+            user_files.pop(chat_id, None)
         else:
-            bot.reply_to(m, "Send .dylib or .ipa only.")
+            bot.reply_to(message, "أرسل ملف بصيغة .dylib أو .ipa فقط.")
+
     except Exception as e:
-        bot.reply_to(m, f"Error:\n{strip_ansi(str(e))}")
-        shutil.rmtree(wd, ignore_errors=True); user_files.pop(cid, None)
+        bot.reply_to(message, f"فشل الدمج ❌:\n{strip_ansi(str(e))}")
+        shutil.rmtree(work_dir, ignore_errors=True)
+        user_files.pop(chat_id, None)
+
 
 print("Bot is running...")
 bot.infinity_polling()
